@@ -110,7 +110,8 @@ first), so it does not need to be on `PATH` (common on WSL2).
 ```
 
 The model is loaded once and every image is processed with it. Output boxes are drawn with a label (class name and
-score) on a green background.
+score), colored per class: each class id always gets the same color, and the label text switches between black and
+white for readability.
 
 | Option | Default | Meaning |
 |---|---|---|
