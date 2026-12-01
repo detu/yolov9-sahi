@@ -85,11 +85,12 @@ static void print_usage(const char* prog) {
         << "\n"
         << "Loads the YOLOv9 model once and runs SAHI on every image given. An .onnx model is\n"
         << "converted to .mnn (next to it) on first use. Directories are scanned for\n"
-        << ".jpg/.jpeg/.png/.bmp/.tif/.tiff/.webp files (sorted by name).\n"
+        << ".jpg/.jpeg/.png/.bmp/.tif/.tiff/.webp files (sorted by name). .png images\n"
+        << "are converted to JPEG before detection.\n"
         << "\n"
         << "  -o, --output <path>    single image: output file (default: output.jpg)\n"
         << "                         several images: output directory (default: output/)\n"
-        << "                         files are written as <name>_det.<ext>\n"
+        << "                         files are written as <name>_det.<ext> (.jpg for .png inputs)\n"
         << "      --csv <path>       also write all detections to a CSV file\n"
         << "  -n, --names <file>     class names, one per line: line 1 = class 0, line 2 = class 1, ...\n"
         << "                         (default: names stored in the ONNX model, if present)\n"
@@ -205,6 +206,33 @@ static bool is_image_file(const fs::path& p) {
     static const char* exts[] = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"};
     for (const char* e : exts) if (ext == e) return true;
     return false;
+}
+
+static bool is_png_file(const fs::path& p) {
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".png";
+}
+
+// Extension of the output for an input image: .png inputs are written as .jpg.
+static std::string output_extension(const fs::path& in) {
+    return is_png_file(in) ? ".jpg" : in.extension().string();
+}
+
+// Re-encode an image as JPEG in memory, so a .png input is detected exactly as
+// the same picture saved as .jpg would be. Returns the input on failure.
+static cv::Mat to_jpeg(const cv::Mat& bgr, int quality = 95) {
+    std::vector<uchar> buf;
+    if (!cv::imencode(".jpg", bgr, buf, {cv::IMWRITE_JPEG_QUALITY, quality})) return bgr;
+    cv::Mat jpg = cv::imdecode(buf, cv::IMREAD_COLOR);
+    return jpg.empty() ? bgr : jpg;
+}
+
+// Load an image as 3-channel BGR; .png inputs are converted to JPEG first.
+static cv::Mat load_image(const fs::path& p) {
+    cv::Mat img = cv::imread(p.string(), cv::IMREAD_COLOR);  // drops any alpha channel
+    if (!img.empty() && is_png_file(p)) img = to_jpeg(img);
+    return img;
 }
 
 // Expand the command-line inputs into a list of image files.
@@ -611,7 +639,7 @@ int main(int argc, char** argv) {
     fs::path out_file, out_dir;
     if (single) {
         out_file = opt.output.empty() ? fs::path("output.jpg") : fs::path(opt.output);
-        if (fs::is_directory(out_file)) out_file /= images[0].stem().string() + "_det" + images[0].extension().string();
+        if (fs::is_directory(out_file)) out_file /= images[0].stem().string() + "_det" + output_extension(images[0]);
     } else {
         out_dir = opt.output.empty() ? fs::path("output") : fs::path(opt.output);
         fs::create_directories(out_dir, ec);
@@ -626,7 +654,7 @@ int main(int argc, char** argv) {
     auto output_for = [&](const fs::path& in) -> fs::path {
         if (single) return out_file;
         std::string base = in.stem().string() + "_det";
-        std::string e = in.extension().string();
+        std::string e = output_extension(in);
         int& n = used_names[base + e];
         std::string name = (++n == 1) ? base + e : base + "_" + std::to_string(n) + e;
         return out_dir / name;
@@ -661,7 +689,7 @@ int main(int argc, char** argv) {
     // ---- Process images; decode the next one in the background meanwhile ----
     size_t ok_images = 0, failed_images = 0, total_dets = 0, beyond_names = 0;
     double total_infer_ms = 0.0;
-    auto load = [](const fs::path& p) { return cv::imread(p.string(), cv::IMREAD_COLOR); };
+    auto load = [](const fs::path& p) { return load_image(p); };
     std::future<cv::Mat> next = std::async(std::launch::async, load, images[0]);
     std::future<bool> pending_save;
     size_t unsaved = 0;
