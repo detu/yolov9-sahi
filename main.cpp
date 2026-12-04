@@ -54,6 +54,7 @@ struct Options {
     std::string box = "auto";         // auto, xyxy, cxcywh
     std::string in_name, out_name;
     bool recursive = false;
+    bool quiet = false;               // -q: don't print each detection's class and confidence
     bool full = false;                // also run on the whole (letterboxed) image
     bool fp16 = false;                // convert with fp16 weights
     bool reconvert = false;           // convert again even if the .mnn is up to date
@@ -95,6 +96,7 @@ static void print_usage(const char* prog) {
         << "  -n, --names <file>     class names, one per line: line 1 = class 0, line 2 = class 1, ...\n"
         << "                         (default: names stored in the ONNX model, if present)\n"
         << "  -r, --recursive        scan directories recursively\n"
+        << "  -q, --quiet            don't print each detection's class name and confidence\n"
         << "\n"
         << "  -d, --backend <b>      " << join(available_backends(), ", ") << " or auto (default: auto =\n"
         << "                         the first available of those, in that order)\n"
@@ -143,6 +145,7 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "--csv")                    { if (!(v = next("--csv")))     return false; opt.csv_path = v; }
         else if (a == "-n" || a == "--names")     { if (!(v = next("--names")))   return false; opt.names_path = v; }
         else if (a == "-r" || a == "--recursive") { opt.recursive = true; }
+        else if (a == "-q" || a == "--quiet")     { opt.quiet = true; }
         else if (a == "-d" || a == "--backend")   { if (!(v = next("--backend"))) return false; opt.backend = v; }
         else if (a == "--precision")              { if (!(v = next("--precision"))) return false; opt.precision = v; }
         else if (a == "-b" || a == "--batch")     { if (!(v = next("--batch")))   return false; opt.batch = std::atoi(v); }
@@ -750,6 +753,18 @@ int main(int argc, char** argv) {
         std::printf("%zu regions (%s), %zu raw -> %zu dets, %.1f ms%s\n", regions.size(),
                     detector->last_run_desc().c_str(), all.size(), merged.size(), infer_ms,
                     failed ? (" | " + std::to_string(failed) + " region(s) failed").c_str() : "");
+
+        // One line per detection: class name and confidence, highest first
+        if (!opt.quiet) {
+            std::vector<const Detection*> sorted;
+            sorted.reserve(merged.size());
+            for (const auto& d : merged) sorted.push_back(&d);
+            std::stable_sort(sorted.begin(), sorted.end(),
+                             [](const Detection* a, const Detection* b) { return a->confidence > b->confidence; });
+            for (const Detection* d : sorted) {
+                std::printf("    %-20s %.3f\n", class_label(class_names, d->class_id).c_str(), d->confidence);
+            }
+        }
         std::fflush(stdout);
 
         if (failed == static_cast<int>(regions.size())) ++failed_images; else ++ok_images;

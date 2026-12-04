@@ -120,6 +120,7 @@ white for readability.
 | `--csv <file>` | | Write all detections (`image,class_id,class_name,score,x1,y1,x2,y2`) |
 | `-n, --names <file>` | model metadata | Class names, one per line: line 1 = class 0, line 2 = class 1, … |
 | `-r, --recursive` | | Scan directories recursively |
+| `-q, --quiet` | | Don't print each detection's class name and confidence |
 | `-d, --backend` | `auto` | `cuda` or `vulkan` (whichever was built), or `cpu`; `auto` = the GPU backend if it works here, else CPU |
 | `--precision` | `normal` | `normal`, `high`, or `low` (fp16 where the backend supports it) |
 | `-b, --batch` | `8` | Regions per inference run (models exported with a fixed batch fall back to 1) |
