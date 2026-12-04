@@ -99,6 +99,7 @@ yolov9_sahi <model.param> <model.bin> <image|dir> [<image|dir> ...] [options]
 | `--csv` | off | write all detections: `image,class_id,class_name,score,x1,y1,x2,y2` |
 | `-n, --names` | `metadata.yaml` | text file of class names, one per line: line 1 = class 0, line 2 = class 1, ... |
 | `-r, --recursive` | off | scan directories recursively |
+| `-q, --quiet` | off | don't print each detection's class name and confidence |
 | `-s, --size` | `metadata.yaml` imgsz, else 640 | model input size = tile size |
 | `--stride` | half a tile | tile stride in pixels (default: 50% overlap) |
 | `--margin` | 8 | drop detections within this many pixels of an interior tile edge |

@@ -59,7 +59,8 @@ struct Options {
     std::string box = "auto";         // box format in the output: auto, xyxy or cxcywh
     std::string pad = "auto";         // letterbox placement: auto, center or topleft
     bool recursive = false;
-    bool gpu = false;                 // Vulkan, if ncnn was built with it
+    bool quiet = false;               // -q: don't print each detection's class and confidence
+    bool gpu = false;                // Vulkan, if ncnn was built with it
     int size = 0;                     // model input size = tile size (0 = metadata.yaml or 640)
     int stride = 0;                   // tile stride (0 = half a tile, i.e. 50% overlap)
     int margin = 8;                   // drop detections within this many px of an interior tile edge
@@ -99,6 +100,7 @@ static void print_usage(const char* prog) {
         << "  -n, --names <file>     class names, one per line: line 1 = class 0, line 2 = class 1, ...\n"
         << "                         (default: names from a metadata.yaml next to the .param, if present)\n"
         << "  -r, --recursive        scan directories recursively\n"
+        << "  -q, --quiet            don't print each detection's class name and confidence\n"
         << "  -s, --size <n>         model input size = tile size (default: imgsz from metadata.yaml, else 640)\n"
         << "      --stride <n>       tile stride in pixels (default: half a tile, i.e. 50% overlap)\n"
         << "      --margin <n>       drop detections within n px of an interior tile edge (default: 8)\n"
@@ -134,6 +136,7 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "--csv")                    { if (!(v = next("--csv")))     return false; opt.csv_path = v; }
         else if (a == "-n" || a == "--names")     { if (!(v = next("--names")))   return false; opt.names_path = v; }
         else if (a == "-r" || a == "--recursive") { opt.recursive = true; }
+        else if (a == "-q" || a == "--quiet")     { opt.quiet = true; }
         else if (a == "-s" || a == "--size")      { if (!(v = next("--size")))    return false; opt.size = std::atoi(v); }
         else if (a == "--stride")                 { if (!(v = next("--stride")))  return false; opt.stride = std::atoi(v); }
         else if (a == "--margin")                 { if (!(v = next("--margin")))  return false; opt.margin = std::atoi(v); }
@@ -1002,6 +1005,18 @@ int main(int argc, char** argv) {
         std::printf("%zu tiles (%d x %d thr), %zu raw -> %zu dets, %.1f ms%s\n",
                     n_regions, used.workers, used.threads, n_raw, merged.size(), infer_ms,
                     failed ? (" | " + std::to_string(failed) + " region(s) failed").c_str() : "");
+
+        // One line per detection: class name and confidence, highest first
+        if (!opt.quiet) {
+            std::vector<const Detection*> sorted;
+            sorted.reserve(merged.size());
+            for (const auto& d : merged) sorted.push_back(&d);
+            std::stable_sort(sorted.begin(), sorted.end(),
+                             [](const Detection* a, const Detection* b) { return a->confidence > b->confidence; });
+            for (const Detection* d : sorted) {
+                std::printf("    %-20s %.3f\n", class_label(class_names, d->class_id).c_str(), d->confidence);
+            }
+        }
         std::fflush(stdout);
 
         if (failed == static_cast<int>(n_regions)) ++failed_images; else ++ok_images;
