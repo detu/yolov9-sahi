@@ -55,6 +55,7 @@ struct Options {
     std::string in_name, out_name;
     bool recursive = false;
     bool quiet = false;               // -q: don't print each detection's class and confidence
+    bool panel = true;                // --no-panel: no list of detections in the output image's top-right corner
     bool full = false;                // also run on the whole (letterboxed) image
     bool fp16 = false;                // convert with fp16 weights
     bool reconvert = false;           // convert again even if the .mnn is up to date
@@ -97,6 +98,7 @@ static void print_usage(const char* prog) {
         << "                         (default: names stored in the ONNX model, if present)\n"
         << "  -r, --recursive        scan directories recursively\n"
         << "  -q, --quiet            don't print each detection's class name and confidence\n"
+        << "      --no-panel         don't list the detections in the top-right corner of the output image\n"
         << "\n"
         << "  -d, --backend <b>      " << join(available_backends(), ", ") << " or auto (default: auto =\n"
         << "                         the first available of those, in that order)\n"
@@ -146,6 +148,7 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "-n" || a == "--names")     { if (!(v = next("--names")))   return false; opt.names_path = v; }
         else if (a == "-r" || a == "--recursive") { opt.recursive = true; }
         else if (a == "-q" || a == "--quiet")     { opt.quiet = true; }
+        else if (a == "--no-panel")               { opt.panel = false; }
         else if (a == "-d" || a == "--backend")   { if (!(v = next("--backend"))) return false; opt.backend = v; }
         else if (a == "--precision")              { if (!(v = next("--precision"))) return false; opt.precision = v; }
         else if (a == "-b" || a == "--batch")     { if (!(v = next("--batch")))   return false; opt.batch = std::atoi(v); }
@@ -513,6 +516,94 @@ static void draw_detections(cv::Mat& bgr_image, const std::vector<Detection>& de
     }
 }
 
+// Panel in the top-right corner listing every detection ("<class name> <score>",
+// highest score first, with a swatch of the class color) on a darkened
+// background. Text scales with the image, so it stays readable on large
+// photos. If the list doesn't fit in the image height, the last line says how
+// many more there are.
+static void draw_detection_panel(cv::Mat& bgr_image, const std::vector<Detection>& dets,
+                                 const std::vector<std::string>& names) {
+    if (bgr_image.empty()) return;
+    const double s = std::clamp(std::min(bgr_image.cols, bgr_image.rows) / 1000.0, 0.5, 2.5);
+    const int FONT = cv::FONT_HERSHEY_SIMPLEX;
+    const double FONT_SCALE = 0.6 * s;
+    const int THICK = std::max(1, static_cast<int>(std::lround(s)));
+    const int PAD = std::max(4, static_cast<int>(std::lround(8 * s)));     // panel padding
+    const int MARGIN = std::max(4, static_cast<int>(std::lround(10 * s)));  // gap to the image edge
+    const int GAP = std::max(2, static_cast<int>(std::lround(4 * s)));     // between lines
+
+    int baseline = 0;
+    const cv::Size ref = cv::getTextSize("Ag", FONT, FONT_SCALE, THICK, &baseline);
+    const int text_h = ref.height + baseline;
+    const int line_h = text_h + GAP;
+    const int swatch = ref.height;
+
+    std::vector<const Detection*> sorted;
+    sorted.reserve(dets.size());
+    for (const auto& d : dets) sorted.push_back(&d);
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const Detection* a, const Detection* b) { return a->confidence > b->confidence; });
+
+    // Lines that fit: header + detections; the last slot becomes "+N more" if needed
+    const int avail_h = bgr_image.rows - 2 * MARGIN - 2 * PAD + GAP;
+    const int max_lines = std::max(1, avail_h / line_h);
+    size_t shown = sorted.size();
+    bool more = false;
+    if (1 + shown > static_cast<size_t>(max_lines)) {
+        shown = max_lines >= 2 ? static_cast<size_t>(max_lines - 2) : 0;
+        more = true;
+    }
+
+    struct Line { std::string name, score; cv::Scalar color; bool swatch; };
+    std::vector<Line> lines;
+    lines.push_back({std::to_string(dets.size()) + (dets.size() == 1 ? " detection" : " detections"), "",
+                     cv::Scalar(), false});
+    for (size_t i = 0; i < shown; ++i) {
+        char score[16];
+        std::snprintf(score, sizeof(score), "%.2f", sorted[i]->confidence);
+        lines.push_back({class_label(names, sorted[i]->class_id), score, class_color(sorted[i]->class_id), true});
+    }
+    if (more && max_lines >= 2) lines.push_back({"+" + std::to_string(sorted.size() - shown) + " more", "", cv::Scalar(), false});
+
+    // Panel width: swatch + name + gap + right-aligned score
+    const int col_gap = 2 * GAP + swatch / 2;
+    int name_w = 0, score_w = 0;
+    for (const auto& l : lines) {
+        int b = 0;
+        const int nw = cv::getTextSize(l.name, FONT, FONT_SCALE, THICK, &b).width + (l.swatch ? swatch + GAP * 2 : 0);
+        name_w = std::max(name_w, nw);
+        if (!l.score.empty()) score_w = std::max(score_w, cv::getTextSize(l.score, FONT, FONT_SCALE, THICK, &b).width);
+    }
+    const int panel_w = std::min(bgr_image.cols - 2 * MARGIN, 2 * PAD + name_w + (score_w ? col_gap + score_w : 0));
+    const int panel_h = std::min(bgr_image.rows - 2 * MARGIN,
+                                 2 * PAD + static_cast<int>(lines.size()) * line_h - GAP);
+    if (panel_w <= 0 || panel_h <= 0) return;
+    const cv::Rect panel(bgr_image.cols - MARGIN - panel_w, MARGIN, panel_w, panel_h);
+
+    cv::Mat roi = bgr_image(panel);
+    roi *= 0.35;  // darken what's underneath, keep it faintly visible
+
+    const cv::Scalar WHITE(255, 255, 255), GRAY(200, 200, 200);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const Line& l = lines[i];
+        const int top = panel.y + PAD + static_cast<int>(i) * line_h;
+        const int text_y = top + ref.height;
+        int x = panel.x + PAD;
+        if (l.swatch) {
+            cv::rectangle(bgr_image, cv::Rect(x, top, swatch, swatch), l.color, cv::FILLED);
+            x += swatch + GAP * 2;
+        }
+        cv::putText(bgr_image, l.name, cv::Point(x, text_y), FONT, FONT_SCALE, l.swatch ? WHITE : GRAY, THICK,
+                    cv::LINE_AA);
+        if (!l.score.empty()) {
+            int b = 0;
+            const int sw = cv::getTextSize(l.score, FONT, FONT_SCALE, THICK, &b).width;
+            cv::putText(bgr_image, l.score, cv::Point(panel.x + panel_w - PAD - sw, text_y), FONT, FONT_SCALE, WHITE,
+                        THICK, cv::LINE_AA);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -730,8 +821,9 @@ int main(int argc, char** argv) {
         if (pending_save.valid() && !pending_save.get()) ++unsaved;
         const fs::path out = output_for(path);
         pending_save = std::async(std::launch::async,
-                                  [bgr, merged, out, &class_names]() mutable {
+                                  [bgr, merged, out, &class_names, panel = opt.panel]() mutable {
                                       draw_detections(bgr, merged, class_names);
+                                      if (panel) draw_detection_panel(bgr, merged, class_names);
                                       try {
                                           if (cv::imwrite(out.string(), bgr)) return true;
                                       } catch (const cv::Exception& e) {

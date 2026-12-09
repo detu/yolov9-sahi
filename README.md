@@ -112,7 +112,9 @@ first), so it does not need to be on `PATH` (common on WSL2).
 The model is loaded once and every image is processed with it. `.png` inputs are converted to JPEG (in memory,
 quality 95) before detection, and their outputs are saved as `<name>_det.jpg`. Output boxes are drawn with a label (class name and
 score), colored per class: each class id always gets the same color, and the label text switches between black and
-white for readability.
+white for readability. A panel in the top-right corner lists all detections of the image (class name and confidence,
+highest first, with a swatch of the class color); if they don't fit in the image height, the last line says how many
+more there are. `--no-panel` turns it off.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -121,6 +123,7 @@ white for readability.
 | `-n, --names <file>` | model metadata | Class names, one per line: line 1 = class 0, line 2 = class 1, … |
 | `-r, --recursive` | | Scan directories recursively |
 | `-q, --quiet` | | Don't print each detection's class name and confidence |
+| `--no-panel` | | Don't list the detections (class name and confidence) in the top-right corner of the output image |
 | `-d, --backend` | `auto` | `cuda` or `vulkan` (whichever was built), or `cpu`; `auto` = the GPU backend if it works here, else CPU |
 | `--precision` | `normal` | `normal`, `high`, or `low` (fp16 where the backend supports it) |
 | `-b, --batch` | `8` | Regions per inference run (models exported with a fixed batch fall back to 1) |
