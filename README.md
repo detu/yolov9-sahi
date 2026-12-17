@@ -100,6 +100,7 @@ yolov9_sahi <model.param> <model.bin> <image|dir> [<image|dir> ...] [options]
 | `-n, --names` | `metadata.yaml` | text file of class names, one per line: line 1 = class 0, line 2 = class 1, ... |
 | `-r, --recursive` | off | scan directories recursively |
 | `-q, --quiet` | off | don't print each detection's class name and confidence |
+| `--no-panel` | off | don't list the detections in the top-right corner of the output image |
 | `-s, --size` | `metadata.yaml` imgsz, else 640 | model input size = tile size |
 | `--stride` | half a tile | tile stride in pixels (default: 50% overlap) |
 | `--margin` | 8 | drop detections within this many pixels of an interior tile edge |
@@ -113,6 +114,15 @@ yolov9_sahi <model.param> <model.bin> <image|dir> [<image|dir> ...] [options]
 | `--box` | `metadata.yaml`, else detected | box format in the output: `xyxy` or `cxcywh` |
 | `--pad` | `metadata.yaml`, else `center` | letterbox placement: `center` or `topleft` |
 | `--in`, `--out` | model's first input/output (`in0`, `out0`) | ncnn blob names |
+
+### Output image
+
+Boxes are drawn with a label (class name and score), colored per class: each class id
+always gets the same color, and the label text switches between black and white for
+readability. A panel in the top-right corner lists all detections of the image (class
+name and confidence, highest first, with a swatch of the class color); if they don't fit
+in the image height, the last line says how many more there are. `--no-panel` turns it
+off.
 
 ### How the tiling works
 
