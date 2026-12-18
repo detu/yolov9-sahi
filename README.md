@@ -42,7 +42,9 @@ you pass the converted `.mnn` and the `.onnx` of the same name is next to it). L
 
 Without LibreYOLO metadata, the box format (`x1,y1,x2,y2` or centre/width/height) is detected from the model's
 output, the image is centred, and class names come from `--names`. `--box`, `--pad`, `--in` and `--out` override
-the detection. A model exported with a fixed batch of 1 still works, one slice per run.
+the detection. A model exported with a fixed batch of 1 still works, one slice per run; so does a model whose graph MNN can only
+shape at batch 1 (e.g. some YOLOv9-P2 exports, which print a `Broadcast error ... Compute Shape Error` once while
+the larger batch is tried).
 
 ## Requirements
 
@@ -126,7 +128,7 @@ more there are. `--no-panel` turns it off.
 | `--no-panel` | | Don't list the detections (class name and confidence) in the top-right corner of the output image |
 | `-d, --backend` | `auto` | `cuda` or `vulkan` (whichever was built), or `cpu`; `auto` = the GPU backend if it works here, else CPU |
 | `--precision` | `normal` | `normal`, `high`, or `low` (fp16 where the backend supports it) |
-| `-b, --batch` | `8` | Regions per inference run (models exported with a fixed batch fall back to 1) |
+| `-b, --batch` | `8` | Regions per inference run (falls back to 1 if the model can't run a larger batch) |
 | `-t, --threads` | all cores | CPU backend threads and pre/post-processing threads |
 | `--fp16` | | Convert the `.onnx` with fp16 weights (`model.fp16.mnn`) |
 | `--reconvert` | | Convert again even if the `.mnn` is up to date |

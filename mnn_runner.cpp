@@ -38,6 +38,13 @@ public:
     bool resize(int batch, std::string& error) {
         net->resizeTensor(in, {batch, 3, cfg.size, cfg.size});
         net->resizeSession(session);
+        // resizeSession() returns nothing; a failed shape computation (e.g. a
+        // "Broadcast error" in a graph that only works at batch 1, as with
+        // some YOLOv9-P2 exports) leaves the session needing a resize.
+        int resize_status = 0;
+        if (!net->getSessionInfo(session, MNN::Interpreter::RESIZE_STATUS, &resize_status) || resize_status != 0) {
+            return false;
+        }
         out = cfg.out_name.empty() ? net->getSessionOutput(session, nullptr)
                                    : net->getSessionOutput(session, cfg.out_name.c_str());
         if (!out) {

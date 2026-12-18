@@ -761,7 +761,7 @@ int main(int argc, char** argv) {
               << info.n_anchor << " anchors x " << (info.n_feat - 4) << " classes, boxes "
               << (info.xyxy ? "xyxy" : "cxcywh") << " (" << info.box_source << ")\n"
               << "Backend: " << engine_name() << ", " << info.backend << " | batch " << info.batch
-              << (info.batch < opt.batch ? " (the model has a fixed batch size)" : "") << " | precision "
+              << (info.batch < opt.batch ? " (the model doesn't run with a larger batch)" : "") << " | precision "
               << opt.precision << " | preprocessing " << prep << " (" << prep_source << "), pad " << pad << " ("
               << pad_source << ")\n"
               << "Slices: " << slice_size << "x" << slice_size << ", overlap " << opt.overlap
