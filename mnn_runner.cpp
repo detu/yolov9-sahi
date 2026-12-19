@@ -1,15 +1,27 @@
-// MNN engine: CUDA, Vulkan or CPU backend.
+// MNN engine (Express Module API): CUDA, Vulkan or CPU backend.
+//
+// A RuntimeManager picks the backend, Module::load opens the model, and the
+// input is an NCHW VARP that the region detector writes into directly.
+// onForward() handles shape changes and layout conversion internally, so there
+// are no sessions, host tensors or explicit copies here.
 
 #include "runner.hpp"
 
 #include <algorithm>
 #include <iostream>
 
-#include <MNN/Interpreter.hpp>
 #include <MNN/MNNForwardType.h>
-#include <MNN/Tensor.hpp>
+#include <MNN/expr/Executor.hpp>
+#include <MNN/expr/ExprCreator.hpp>
+#include <MNN/expr/Module.hpp>
+
+using namespace MNN::Express;
 
 namespace {
+
+MNNForwardType forward_type(const std::string& b) {
+    return b == "cuda" ? MNN_FORWARD_CUDA : b == "vulkan" ? MNN_FORWARD_VULKAN : MNN_FORWARD_CPU;
+}
 
 const char* forward_name(int t) {
     switch (t) {
@@ -23,54 +35,33 @@ const char* forward_name(int t) {
 
 class MnnRunner : public Runner {
 public:
-    std::shared_ptr<MNN::Interpreter> net;
-    MNN::Session* session = nullptr;
-    MNN::Tensor* in = nullptr;
-    MNN::Tensor* out = nullptr;
-    std::unique_ptr<MNN::Tensor> host_in, host_out;
-    EngineConfig cfg;
+    std::shared_ptr<Executor::RuntimeManager> rt;
+    std::shared_ptr<Module> net;
+    VARP in, out;
+    int size = 640;
 
-    ~MnnRunner() override {
-        if (net && session) net->releaseSession(session);
+    // New input of `batch` regions, run once on zeros: false if the model can't
+    // take that shape (fixed batch 1, or a graph MNN can only shape at batch 1).
+    bool try_batch(int batch) {
+        in = _Input({batch, 3, size, size}, NCHW, halide_type_of<float>());
+        std::fill_n(in->writeMap<float>(), static_cast<size_t>(batch) * 3 * size * size, 0.f);
+        std::string err;
+        if (!run(err)) return false;
+        const std::vector<int64_t> s = output_shape();
+        return s.size() == 3 && s[0] == batch;
     }
 
-    // Shape the session for `batch` regions; false if the model can't take it.
-    bool resize(int batch, std::string& error) {
-        net->resizeTensor(in, {batch, 3, cfg.size, cfg.size});
-        net->resizeSession(session);
-        // resizeSession() returns nothing; a failed shape computation (e.g. a
-        // "Broadcast error" in a graph that only works at batch 1, as with
-        // some YOLOv9-P2 exports) leaves the session needing a resize.
-        int resize_status = 0;
-        if (!net->getSessionInfo(session, MNN::Interpreter::RESIZE_STATUS, &resize_status) || resize_status != 0) {
-            return false;
-        }
-        out = cfg.out_name.empty() ? net->getSessionOutput(session, nullptr)
-                                   : net->getSessionOutput(session, cfg.out_name.c_str());
-        if (!out) {
-            error = "output '" + cfg.out_name + "' not found";
-            return false;
-        }
-        const std::vector<int> s = out->shape();
-        if (s.size() != 3 || s[0] != batch) return false;
-        host_in.reset(new MNN::Tensor(in, MNN::Tensor::CAFFE));
-        host_out.reset(new MNN::Tensor(out, MNN::Tensor::CAFFE));
-        return true;
-    }
-
-    float* input() override { return host_in->host<float>(); }
+    float* input() override { return in->writeMap<float>(); }
 
     bool run(std::string& error) override {
-        if (!in->copyFromHostTensor(host_in.get())) {
-            error = "copy to the backend failed";
+        std::vector<VARP> outs = net->onForward({in});
+        if (outs.empty() || outs[0].get() == nullptr || outs[0]->getInfo() == nullptr) {
+            error = "onForward failed";
             return false;
         }
-        const MNN::ErrorCode rc = net->runSession(session);
-        if (rc != MNN::NO_ERROR) {
-            error = "runSession failed (MNN error " + std::to_string(static_cast<int>(rc)) + ")";
-            return false;
-        }
-        if (!out->copyToHostTensor(host_out.get())) {
+        out = outs[0];
+        if (out->getInfo()->order == NC4HW4) out = _Convert(out, NCHW);
+        if (out->readMap<float>() == nullptr) {  // waits for the GPU, copies to the host
             error = "copy from the backend failed";
             return false;
         }
@@ -78,10 +69,10 @@ public:
     }
 
     std::vector<int64_t> output_shape() const override {
-        const std::vector<int> s = out->shape();
-        return std::vector<int64_t>(s.begin(), s.end());
+        const std::vector<int>& d = out->getInfo()->dim;
+        return std::vector<int64_t>(d.begin(), d.end());
     }
-    const float* output() const override { return host_out->host<float>(); }
+    const float* output() const override { return out->readMap<float>(); }
 };
 
 }  // namespace
@@ -102,84 +93,73 @@ std::vector<std::string> available_backends() {
 
 std::unique_ptr<Runner> create_runner(const EngineConfig& cfg, RunnerInfo& info, std::string& error) {
     std::unique_ptr<MnnRunner> m(new MnnRunner);
-    m->cfg = cfg;
-    m->net.reset(MNN::Interpreter::createFromFile(cfg.model_path.c_str()), MNN::Interpreter::destroy);
+    m->size = cfg.size;
+
+    // 1. Backend: the requested one, or the first available GPU backend for "auto"
+    const std::vector<std::string> order = cfg.backend == "auto" ? available_backends()
+                                                                 : std::vector<std::string>{cfg.backend};
+    for (const std::string& b : order) {
+        MNN::ScheduleConfig sc;
+        sc.type = forward_type(b);
+        sc.backupType = MNN_FORWARD_CPU;  // ops a GPU backend lacks run on the CPU
+        if (sc.type == MNN_FORWARD_CPU) sc.numThread = std::max(1, cfg.threads);  // GPU: a mode flag
+        MNN::BackendConfig bc;  // copied by createRuntimeManager
+        bc.precision = cfg.precision == "high" ? MNN::BackendConfig::Precision_High
+                     : cfg.precision == "low"  ? MNN::BackendConfig::Precision_Low
+                                               : MNN::BackendConfig::Precision_Normal;
+        sc.backendConfig = &bc;
+        std::shared_ptr<Executor::RuntimeManager> rt(Executor::RuntimeManager::createRuntimeManager(sc),
+                                                     Executor::RuntimeManager::destroy);
+        int used = MNN_FORWARD_CPU;  // MNN picks the CPU when the backend isn't usable here
+        rt->getInfo(MNN::Interpreter::BACKENDS, &used);
+        if (used == MNN_FORWARD_CPU_EXTENSION) used = MNN_FORWARD_CPU;
+        if (used != sc.type) {
+            if (cfg.backend == "auto") continue;  // try the next one
+            std::cerr << "Warning: " << b << " backend not available here; MNN uses " << forward_name(used) << "\n";
+        }
+        m->rt = rt;
+        info.backend = forward_name(used);
+        if (used == MNN_FORWARD_CPU) info.backend += " (" + std::to_string(std::max(1, cfg.threads)) + " threads)";
+        break;
+    }
+    if (!m->rt) {
+        error = "MNN could not create a runtime";
+        return nullptr;
+    }
+
+    // 2. Model: empty name lists mean "the model's own inputs/outputs"
+    std::vector<std::string> ins, outs;
+    if (!cfg.in_name.empty()) ins.push_back(cfg.in_name);
+    if (!cfg.out_name.empty()) outs.push_back(cfg.out_name);
+    m->net.reset(Module::load(ins, outs, cfg.model_path.c_str(), m->rt), Module::destroy);
     if (!m->net) {
         error = "MNN cannot load " + cfg.model_path;
         return nullptr;
     }
-    m->net->setSessionMode(MNN::Interpreter::Session_Release);
-
-    // Backend: the requested one, or the first compiled GPU backend for "auto"
-    std::vector<std::string> order;
-    if (cfg.backend == "auto") order = available_backends();
-    else order = {cfg.backend};
-    for (const std::string& b : order) {
-        MNN::ScheduleConfig sc;
-        sc.type = b == "cuda" ? MNN_FORWARD_CUDA : b == "vulkan" ? MNN_FORWARD_VULKAN : MNN_FORWARD_CPU;
-        sc.backupType = MNN_FORWARD_CPU;  // ops a GPU backend lacks run on the CPU
-        if (sc.type == MNN_FORWARD_CPU) sc.numThread = std::max(1, cfg.threads);
-        MNN::BackendConfig bc;
-        bc.precision = cfg.precision == "high" ? MNN::BackendConfig::Precision_High
-                     : cfg.precision == "low" ? MNN::BackendConfig::Precision_Low
-                                              : MNN::BackendConfig::Precision_Normal;
-        sc.backendConfig = &bc;
-        MNN::Session* s = m->net->createSession(sc);
-        if (!s) continue;
-        int used[4] = {MNN_FORWARD_CPU, MNN_FORWARD_CPU, MNN_FORWARD_CPU, MNN_FORWARD_CPU};
-        m->net->getSessionInfo(s, MNN::Interpreter::BACKENDS, used);
-        if (used[0] == MNN_FORWARD_CPU_EXTENSION) used[0] = MNN_FORWARD_CPU;  // x86/ARM CPU backend
-        if (used[0] != sc.type) {
-            // MNN fell back to the CPU: the backend isn't available on this machine
-            if (cfg.backend != "auto") {
-                std::cerr << "Warning: " << b << " backend not available here; MNN uses "
-                          << forward_name(used[0]) << "\n";
-            } else if (sc.type != MNN_FORWARD_CPU) {
-                m->net->releaseSession(s);
-                continue;
-            }
-        }
-        m->session = s;
-        info.backend = forward_name(used[0]);
-        if (used[0] == MNN_FORWARD_CPU) info.backend += " (" + std::to_string(std::max(1, cfg.threads)) + " threads)";
-        break;
-    }
-    if (!m->session) {
-        error = "MNN could not create a session";
+    const Module::Info* mi = m->net->getInfo();
+    if (mi->inputNames.size() != 1) {
+        error = "the model has " + std::to_string(mi->inputNames.size()) + " inputs; expected one";
         return nullptr;
     }
-
-    // One input, one decoded output (B, anchors, 4 + classes) expected
-    const auto& outs = m->net->getSessionOutputAll(m->session);
-    if (cfg.out_name.empty() && outs.size() != 1) {
-        error = "the model has " + std::to_string(outs.size()) + " outputs; expected one decoded output "
-                "(batch, anchors, 4 + classes). Export the default ONNX (not a raw-heads layout), or "
+    if (mi->outputNames.size() != 1) {
+        error = "the model has " + std::to_string(mi->outputNames.size()) + " outputs; expected one decoded "
+                "output (batch, anchors, 4 + classes). Export the default ONNX (not a raw-heads layout), or "
                 "pass the output name with --out.";
         return nullptr;
     }
-    m->in = cfg.in_name.empty() ? m->net->getSessionInput(m->session, nullptr)
-                                : m->net->getSessionInput(m->session, cfg.in_name.c_str());
-    if (!m->in) {
-        error = "input '" + cfg.in_name + "' not found";
-        return nullptr;
-    }
-    info.in_name = cfg.in_name.empty() ? m->net->getSessionInputAll(m->session).begin()->first : cfg.in_name;
-    info.out_name = cfg.out_name.empty() ? outs.begin()->first : cfg.out_name;
+    info.in_name = mi->inputNames[0];
+    info.out_name = mi->outputNames[0];
 
-    // Batch: try the requested size; models exported without a dynamic batch stay at 1
-    std::string err;
+    // 3. Batch: try the requested size; models without a dynamic batch stay at 1
     info.batch = std::max(1, cfg.batch);
-    if (!m->resize(info.batch, err)) {
-        if (!err.empty()) {
-            error = err;
-            return nullptr;
-        }
+    if (!m->try_batch(info.batch)) {
         info.batch = 1;
-        if (!m->resize(1, err)) {
-            const std::vector<int> s = m->out ? m->out->shape() : std::vector<int>{};
+        if (!m->try_batch(1)) {
             std::string sh;
-            for (int v : s) sh += (sh.empty() ? "" : ",") + std::to_string(v);
-            error = err.empty() ? "output has shape [" + sh + "], expected [batch, anchors, 4 + classes]" : err;
+            if (m->out.get() != nullptr && m->out->getInfo() != nullptr)
+                for (int v : m->out->getInfo()->dim) sh += (sh.empty() ? "" : ",") + std::to_string(v);
+            error = sh.empty() ? "test run failed"
+                               : "output has shape [" + sh + "], expected [batch, anchors, 4 + classes]";
             return nullptr;
         }
     }
