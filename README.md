@@ -114,6 +114,7 @@ yolov9_sahi <model.param> <model.bin> <image|dir> [<image|dir> ...] [options]
 | `-j, --cores` | physical cores | total thread budget |
 | `--gpu` | off | Vulkan (needs `-DSAHI_VULKAN=ON`) |
 | `-b, --batch` | 8 | GPU: tiles recorded into one Vulkan submission |
+| `--precision` | `fp32` | GPU: `fp32`, `mixed` (fp16 storage, fp32 arithmetic) or `fp16` (ncnn's own default: fastest, but trained YOLOv9 activations can overflow fp16 and lose all detections) |
 | `--conf` | 0.25 | confidence threshold |
 | `--iou` | 0.45 | NMS IoU threshold within a tile, and for the final merge with `drop` |
 | `--box` | `metadata.yaml`, else detected | box format in the output: `xyxy` or `cxcywh` |
@@ -213,6 +214,13 @@ CPU prepares the next batch's tiles and decodes the last one's results. The tile
 image are split into the fewest batches of at most `--batch`, as even as possible (15
 tiles → 8 + 7). More GPU memory is used with larger batches; `-b 1` gives the old
 one-tile-per-submission behaviour.
+
+**Precision.** ncnn's Vulkan path stores and computes in fp16 by default. With trained
+YOLOv9 weights some activations exceed fp16's range, the class scores become inf/NaN
+and nothing is detected, so this program runs the GPU in fp32 by default.
+`--precision mixed` keeps fp16 storage (half the memory traffic) with fp32 arithmetic;
+`--precision fp16` is ncnn's default. Check the detections against a CPU run before
+using either.
 
 ncnn also has a batch dimension (`NCNN_BATCH`), but most layers (convolutions included)
 run it as a loop over the batch, plus a copy of every activation into the batch buffer,

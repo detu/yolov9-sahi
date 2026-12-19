@@ -76,6 +76,7 @@ struct Options {
     float match_thresh = 0.5f;        // overlap above which nmm/nms join boxes
     int margin = 8;                   // drop: drop detections within this many px of an interior tile edge
     int batch = 8;                    // GPU: tiles per Vulkan submission
+    std::string precision = "fp32";   // GPU: fp32, mixed (fp16 storage, fp32 math) or fp16 (ncnn's default)
     float pre_scale = 1.0f;           // downscale the image before tiling (fewer tiles)
     int workers = 0;                  // parallel tile workers (0 = auto: one per core, up to the tile count)
     int threads_per_worker = 0;       // ncnn threads per worker (0 = auto: cores / workers)
@@ -132,6 +133,9 @@ static void print_usage(const char* prog) {
         << "  -j, --cores <n>        total thread budget (default: physical CPU cores)\n"
         << "      --gpu              use Vulkan (needs a build with -DSAHI_VULKAN=ON)\n"
         << "  -b, --batch <n>        GPU: tiles recorded into one Vulkan submission (default: 8)\n"
+        << "      --precision <p>    GPU: fp32 (default), mixed (fp16 storage, fp32 arithmetic) or fp16\n"
+        << "                         (fp16 storage and arithmetic: fastest, but YOLOv9 activations can\n"
+        << "                         overflow fp16, which loses detections)\n"
         << "      --conf <c>         confidence threshold (default: 0.25)\n"
         << "      --iou <i>          NMS IoU threshold per tile, and for the final merge with drop (default: 0.45)\n"
         << "      --box <fmt>        box format in the model output: xyxy (LibreYOLO) or cxcywh\n"
@@ -169,6 +173,7 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "--match")                  { if (!(v = next("--match")))   return false; opt.match = v; }
         else if (a == "--match-thresh")           { if (!(v = next("--match-thresh"))) return false; opt.match_thresh = std::strtof(v, nullptr); }
         else if (a == "-b" || a == "--batch")     { if (!(v = next("--batch")))   return false; opt.batch = std::atoi(v); }
+        else if (a == "--precision")              { if (!(v = next("--precision"))) return false; opt.precision = v; }
         else if (a == "--margin")                 { if (!(v = next("--margin")))  return false; opt.margin = std::atoi(v); }
         else if (a == "--pre-scale")              { if (!(v = next("--pre-scale"))) return false; opt.pre_scale = std::strtof(v, nullptr); }
         else if (a == "-w" || a == "--workers")   { if (!(v = next("--workers"))) return false; opt.workers = std::atoi(v); }
@@ -195,6 +200,10 @@ static bool parse_args(int argc, char** argv, Options& opt) {
     if (opt.match != "ios" && opt.match != "iou") { std::cerr << "--match must be ios or iou\n"; return false; }
     if (!(opt.match_thresh >= 0.0f && opt.match_thresh <= 1.0f)) { std::cerr << "--match-thresh must be in [0, 1]\n"; return false; }
     if (opt.batch < 1) { std::cerr << "--batch must be at least 1\n"; return false; }
+    if (opt.precision != "fp32" && opt.precision != "mixed" && opt.precision != "fp16") {
+        std::cerr << "--precision must be fp32, mixed or fp16\n";
+        return false;
+    }
     if (opt.margin < 0) { std::cerr << "--margin must be 0 or more\n"; return false; }
     if (!(opt.pre_scale > 0.0f && opt.pre_scale <= 1.0f)) { std::cerr << "--pre-scale must be in (0, 1]\n"; return false; }
     if (opt.box != "auto" && opt.box != "xyxy" && opt.box != "cxcywh") { std::cerr << "--box must be xyxy or cxcywh\n"; return false; }
@@ -1137,6 +1146,20 @@ int main(int argc, char** argv) {
         n.opt.num_threads = threads;
         n.opt.lightmode = true;  // free intermediate blobs as soon as possible
         n.opt.use_vulkan_compute = use_gpu;
+        if (use_gpu) {
+            // ncnn's Vulkan path stores and computes in fp16 by default. Trained
+            // YOLOv9 weights can push activations past fp16's range (65504), and the
+            // resulting inf/NaN scores give no detections, so default to fp32.
+            // Set before load_param: pipelines are chosen when the model loads.
+            const bool fp16_storage = opt.precision != "fp32";
+            const bool fp16_math = opt.precision == "fp16";
+            n.opt.use_fp16_packed = fp16_storage;
+            n.opt.use_fp16_storage = fp16_storage;
+            n.opt.use_fp16_uniform = fp16_math;
+            n.opt.use_fp16_arithmetic = fp16_math;
+            n.opt.use_bf16_packed = false;
+            n.opt.use_bf16_storage = false;
+        }
         // With several tiles in flight, idle ncnn threads must not spin-wait
         // for work (default 20 ms): they would burn cores other tiles need.
         n.opt.openmp_blocktime = concurrent ? 0 : 20;
@@ -1240,7 +1263,7 @@ int main(int argc, char** argv) {
 
     const std::string plan_desc =
         use_gpu ? "batches of up to " + std::to_string(opt.batch) + " tile(s), " + std::to_string(plan.workers) +
-                      " in flight"
+                      " in flight, precision " + opt.precision
                 : std::to_string(cores) + " cores: " + std::to_string(plan.workers) + " tile(s) in parallel x " +
                       std::to_string(plan.threads) + " thread(s)";
     std::string merge_desc;
