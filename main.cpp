@@ -1,11 +1,17 @@
 // YOLOv9 tiled inference with ncnn.
 //
-// The image is cut into model-sized tiles on a grid with 50% overlap (stride =
-// half a tile by default); the last tile in each row/column is clamped to the
-// image border. Every tile runs through YOLOv9 at native resolution.
-// Detections touching an interior tile edge are dropped, because the
-// neighbouring tile sees those objects whole; the rest are mapped back to the
-// image and merged with one class-aware NMS.
+// The image is cut into model-sized tiles on a grid; the last tile in each
+// row/column is clamped to the image border. Every tile runs through YOLOv9 at
+// native resolution. Two ways to join the tiles (--merge):
+//   drop (default): 50% overlap. Detections touching an interior tile edge are
+//     dropped, because the neighbouring tile sees those objects whole; the rest
+//     are mapped back to the image and merged with one class-aware NMS.
+//   nmm / nms: 20% overlap, as in SAHI (fewer tiles). Every detection is kept,
+//     and the full box and the fragments of an object cut by a tile edge are
+//     joined by greedy merging (nmm) or suppressed (nms), matched by
+//     intersection over the smaller box (ios) or IoU.
+// With Vulkan (--gpu), several tiles are recorded into one GPU submission
+// (--batch), and a few such batches are in flight at once (--workers).
 
 #include <algorithm>
 #include <cctype>
@@ -63,8 +69,13 @@ struct Options {
     bool panel = true;                // --no-panel: no list of detections in the output image's top-right corner
     bool gpu = false;                // Vulkan, if ncnn was built with it
     int size = 0;                     // model input size = tile size (0 = metadata.yaml or 640)
-    int stride = 0;                   // tile stride (0 = half a tile, i.e. 50% overlap)
-    int margin = 8;                   // drop detections within this many px of an interior tile edge
+    int stride = 0;                   // tile stride (0 = from --overlap, else per --merge: 50% or 20% overlap)
+    float overlap = -1.0f;            // tile overlap ratio (< 0 = per --merge)
+    std::string merge = "drop";       // joining tiles: drop (edge drop + NMS), nmm or nms (SAHI-style)
+    std::string match = "ios";        // overlap metric for nmm/nms: ios or iou
+    float match_thresh = 0.5f;        // overlap above which nmm/nms join boxes
+    int margin = 8;                   // drop: drop detections within this many px of an interior tile edge
+    int batch = 8;                    // GPU: tiles per Vulkan submission
     float pre_scale = 1.0f;           // downscale the image before tiling (fewer tiles)
     int workers = 0;                  // parallel tile workers (0 = auto: one per core, up to the tile count)
     int threads_per_worker = 0;       // ncnn threads per worker (0 = auto: cores / workers)
@@ -104,15 +115,25 @@ static void print_usage(const char* prog) {
         << "  -q, --quiet            don't print each detection's class name and confidence\n"
         << "      --no-panel         don't list the detections in the top-right corner of the output image\n"
         << "  -s, --size <n>         model input size = tile size (default: imgsz from metadata.yaml, else 640)\n"
-        << "      --stride <n>       tile stride in pixels (default: half a tile, i.e. 50% overlap)\n"
-        << "      --margin <n>       drop detections within n px of an interior tile edge (default: 8)\n"
+        << "      --merge <m>        how tiles are joined:\n"
+        << "                           drop = drop detections at interior tile edges, then NMS (default; 50% overlap)\n"
+        << "                           nmm  = keep all, merge an object's full box and fragments into one (20% overlap)\n"
+        << "                           nms  = keep all, suppress overlapping boxes (20% overlap)\n"
+        << "      --overlap <r>      tile overlap ratio, 0 <= r < 1 (default: 0.5 with drop, 0.2 with nmm/nms)\n"
+        << "      --stride <n>       tile stride in pixels, instead of --overlap\n"
+        << "      --match <m>        nmm/nms: ios = intersection over the smaller box (default; joins\n"
+        << "                         fragments of an object cut by a tile edge), iou = intersection over union\n"
+        << "      --match-thresh <t> nmm/nms: overlap above which boxes are joined (default: 0.5)\n"
+        << "      --margin <n>       drop: drop detections within n px of an interior tile edge (default: 8)\n"
         << "      --pre-scale <f>    downscale the image by f (0 < f <= 1) before tiling (default: 1)\n"
-        << "  -w, --workers <n>      tiles run in parallel (default: one per core, never more than tiles)\n"
+        << "  -w, --workers <n>      CPU: tiles run in parallel (default: one per core, never more than tiles)\n"
+        << "                         GPU: batches in flight at once (default: 2)\n"
         << "  -t, --threads <n>      ncnn threads per tile (default: cores / workers)\n"
         << "  -j, --cores <n>        total thread budget (default: physical CPU cores)\n"
         << "      --gpu              use Vulkan (needs a build with -DSAHI_VULKAN=ON)\n"
+        << "  -b, --batch <n>        GPU: tiles recorded into one Vulkan submission (default: 8)\n"
         << "      --conf <c>         confidence threshold (default: 0.25)\n"
-        << "      --iou <i>          NMS IoU threshold, per tile and for the final merge (default: 0.45)\n"
+        << "      --iou <i>          NMS IoU threshold per tile, and for the final merge with drop (default: 0.45)\n"
         << "      --box <fmt>        box format in the model output: xyxy (LibreYOLO) or cxcywh\n"
         << "                         (default: from metadata.yaml, else detected from the output)\n"
         << "      --pad <mode>       letterbox placement: center or topleft (LibreYOLO checkpoints)\n"
@@ -123,6 +144,7 @@ static void print_usage(const char* prog) {
 
 static bool parse_args(int argc, char** argv, Options& opt) {
     std::vector<std::string> positional;
+    bool overlap_given = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&](const char* name) -> const char* {
@@ -142,6 +164,11 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "--no-panel")               { opt.panel = false; }
         else if (a == "-s" || a == "--size")      { if (!(v = next("--size")))    return false; opt.size = std::atoi(v); }
         else if (a == "--stride")                 { if (!(v = next("--stride")))  return false; opt.stride = std::atoi(v); }
+        else if (a == "--overlap")                { if (!(v = next("--overlap"))) return false; opt.overlap = std::strtof(v, nullptr); overlap_given = true; }
+        else if (a == "--merge")                  { if (!(v = next("--merge")))   return false; opt.merge = v; }
+        else if (a == "--match")                  { if (!(v = next("--match")))   return false; opt.match = v; }
+        else if (a == "--match-thresh")           { if (!(v = next("--match-thresh"))) return false; opt.match_thresh = std::strtof(v, nullptr); }
+        else if (a == "-b" || a == "--batch")     { if (!(v = next("--batch")))   return false; opt.batch = std::atoi(v); }
         else if (a == "--margin")                 { if (!(v = next("--margin")))  return false; opt.margin = std::atoi(v); }
         else if (a == "--pre-scale")              { if (!(v = next("--pre-scale"))) return false; opt.pre_scale = std::strtof(v, nullptr); }
         else if (a == "-w" || a == "--workers")   { if (!(v = next("--workers"))) return false; opt.workers = std::atoi(v); }
@@ -162,6 +189,12 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         return false;
     }
     if (opt.stride < 0) { std::cerr << "--stride must be positive\n"; return false; }
+    if (overlap_given && !(opt.overlap >= 0.0f && opt.overlap < 1.0f)) { std::cerr << "--overlap must be in [0, 1)\n"; return false; }
+    if (overlap_given && opt.stride > 0) { std::cerr << "Give either --overlap or --stride, not both\n"; return false; }
+    if (opt.merge != "drop" && opt.merge != "nmm" && opt.merge != "nms") { std::cerr << "--merge must be drop, nmm or nms\n"; return false; }
+    if (opt.match != "ios" && opt.match != "iou") { std::cerr << "--match must be ios or iou\n"; return false; }
+    if (!(opt.match_thresh >= 0.0f && opt.match_thresh <= 1.0f)) { std::cerr << "--match-thresh must be in [0, 1]\n"; return false; }
+    if (opt.batch < 1) { std::cerr << "--batch must be at least 1\n"; return false; }
     if (opt.margin < 0) { std::cerr << "--margin must be 0 or more\n"; return false; }
     if (!(opt.pre_scale > 0.0f && opt.pre_scale <= 1.0f)) { std::cerr << "--pre-scale must be in (0, 1]\n"; return false; }
     if (opt.box != "auto" && opt.box != "xyxy" && opt.box != "cxcywh") { std::cerr << "--box must be xyxy or cxcywh\n"; return false; }
@@ -516,32 +549,54 @@ struct WorkerPools {
     }
 };
 
-static bool detect_region(const ncnn::Net& net, const ModelInfo& mi, const cv::Mat& bgr,
-                          const Region& r, float conf, float nms_iou, WorkerPools* pools,
-                          std::vector<Detection>& out) {
+// One region's network input and how it maps back to the image.
+struct RegionInput {
+    ncnn::Mat in;  // 3 x size x size, RGB, 0..1
+    float scale = 1.0f;
+    int pad_l = 0, pad_t = 0;
+};
+
+static void prepare_region(const ModelInfo& mi, const cv::Mat& bgr, const Region& r, RegionInput& t) {
     const int S = mi.size;
-    const float scale = std::min(static_cast<float>(S) / r.width, static_cast<float>(S) / r.height);
-    const int nw = std::min(S, std::max(1, static_cast<int>(r.width * scale)));
-    const int nh = std::min(S, std::max(1, static_cast<int>(r.height * scale)));
-    const int pad_l = mi.topleft ? 0 : (S - nw) / 2;
-    const int pad_t = mi.topleft ? 0 : (S - nh) / 2;
+    t.scale = std::min(static_cast<float>(S) / r.width, static_cast<float>(S) / r.height);
+    const int nw = std::min(S, std::max(1, static_cast<int>(r.width * t.scale)));
+    const int nh = std::min(S, std::max(1, static_cast<int>(r.height * t.scale)));
+    t.pad_l = mi.topleft ? 0 : (S - nw) / 2;
+    t.pad_t = mi.topleft ? 0 : (S - nh) / 2;
 
     // Read the region straight from the BGR image (row stride = full image row), convert to RGB
     const unsigned char* src = bgr.ptr<unsigned char>(r.y) + static_cast<size_t>(r.x) * 3;
     ncnn::Mat resized = ncnn::Mat::from_pixels_resize(src, ncnn::Mat::PIXEL_BGR2RGB, r.width, r.height,
                                                       static_cast<int>(bgr.step[0]), nw, nh);
-    ncnn::Mat in;
-    ncnn::copy_make_border(resized, in, pad_t, S - nh - pad_t, pad_l, S - nw - pad_l,
+    ncnn::copy_make_border(resized, t.in, t.pad_t, S - nh - t.pad_t, t.pad_l, S - nw - t.pad_l,
                            ncnn::BORDER_CONSTANT, 114.0f);
     const float norm[3] = {1 / 255.0f, 1 / 255.0f, 1 / 255.0f};
-    in.substract_mean_normalize(nullptr, norm);
+    t.in.substract_mean_normalize(nullptr, norm);
+}
+
+// Decode one region's head output and suppress within the region: the head
+// predicts many overlapping boxes per object.
+static bool finish_region(const ncnn::Mat& raw, const ModelInfo& mi, const RegionInput& t, const Region& r,
+                          float conf, float nms_iou, std::vector<Detection>& out) {
+    std::vector<Detection> dets;
+    if (!decode_yolo(raw, mi.xyxy, conf, t.scale, t.pad_l, t.pad_t, r, dets)) return false;
+    std::vector<Detection> kept = apply_class_aware_nms(dets, conf, nms_iou);
+    out.insert(out.end(), kept.begin(), kept.end());
+    return true;
+}
+
+static bool detect_region(const ncnn::Net& net, const ModelInfo& mi, const cv::Mat& bgr,
+                          const Region& r, float conf, float nms_iou, WorkerPools* pools,
+                          std::vector<Detection>& out) {
+    RegionInput t;
+    prepare_region(mi, bgr, r, t);
 
     ncnn::Extractor ex = net.create_extractor();
     if (pools) {
         ex.set_blob_allocator(&pools->blob);
         ex.set_workspace_allocator(&pools->workspace);
     }
-    if (ex.input(mi.in_blob.c_str(), in) != 0) {
+    if (ex.input(mi.in_blob.c_str(), t.in) != 0) {
         std::fprintf(stderr, "Cannot feed input blob '%s'\n", mi.in_blob.c_str());
         return false;
     }
@@ -550,15 +605,87 @@ static bool detect_region(const ncnn::Net& net, const ModelInfo& mi, const cv::M
         std::fprintf(stderr, "Inference failed on region (%d,%d %dx%d)\n", r.x, r.y, r.width, r.height);
         return false;
     }
+    return finish_region(raw, mi, t, r, conf, nms_iou, out);
+}
 
-    std::vector<Detection> dets;
-    if (!decode_yolo(raw, mi.xyxy, conf, scale, pad_l, pad_t, r, dets)) return false;
+#if NCNN_VULKAN
+// Run several regions in one Vulkan submission: every region's upload,
+// network and download are recorded into one command buffer, which is
+// submitted and waited on once. This saves a submit + fence wait per tile and
+// lets the GPU run the tiles back to back. Each region gets its own blob
+// allocator from the device's pool, so lightmode's early release of one
+// network's intermediate blobs cannot hand memory to another network that is
+// recorded in the same command buffer. `out[k]` receives region k's
+// detections (after per-region NMS). Safe to call concurrently.
+static bool detect_regions_gpu(const ncnn::Net& net, const ModelInfo& mi, const cv::Mat& bgr,
+                               const Region* regions, int n, float conf, float nms_iou,
+                               std::vector<Detection>* out) {
+    const ncnn::VulkanDevice* vkdev = net.vulkan_device();
+    std::vector<RegionInput> inputs(n);
+    for (int k = 0; k < n; ++k) prepare_region(mi, bgr, regions[k], inputs[k]);
 
-    // The head predicts many overlapping boxes per object: suppress within the region first
-    std::vector<Detection> kept = apply_class_aware_nms(dets, conf, nms_iou);
-    out.insert(out.end(), kept.begin(), kept.end());
+    std::vector<ncnn::VkAllocator*> blob_alloc(n, nullptr);
+    ncnn::VkAllocator* staging_alloc = vkdev->acquire_staging_allocator();
+    std::vector<ncnn::Mat> raw(n);
+    int ret = 0;
+    {
+        ncnn::VkCompute cmd(vkdev);
+        std::vector<ncnn::Extractor> exs;
+        exs.reserve(n);
+        std::vector<ncnn::VkMat> in_gpu(n), out_gpu(n);
+        for (int k = 0; k < n && ret == 0; ++k) {
+            blob_alloc[k] = vkdev->acquire_blob_allocator();
+            ncnn::Option o = net.opt;
+            o.blob_vkallocator = blob_alloc[k];
+            o.workspace_vkallocator = blob_alloc[k];
+            o.staging_vkallocator = staging_alloc;
+            cmd.record_upload(inputs[k].in, in_gpu[k], o);
+
+            exs.push_back(net.create_extractor());
+            ncnn::Extractor& ex = exs.back();
+            ex.set_blob_vkallocator(blob_alloc[k]);
+            ex.set_workspace_vkallocator(blob_alloc[k]);
+            ex.set_staging_vkallocator(staging_alloc);
+            if (ex.input(mi.in_blob.c_str(), in_gpu[k]) != 0) {
+                std::fprintf(stderr, "Cannot feed input blob '%s'\n", mi.in_blob.c_str());
+                ret = -1;
+                break;
+            }
+            if (ex.extract(mi.out_blob.c_str(), out_gpu[k], cmd) != 0) {
+                ret = -1;
+                break;
+            }
+            cmd.record_download(out_gpu[k], raw[k], o);
+        }
+        if (ret == 0) ret = cmd.submit_and_wait();
+        // The extractors and GPU mats go out of scope here, before their allocators are returned
+    }
+    for (ncnn::VkAllocator* a : blob_alloc) if (a) vkdev->reclaim_blob_allocator(a);
+    vkdev->reclaim_staging_allocator(staging_alloc);
+    if (ret != 0) {
+        std::fprintf(stderr, "Vulkan inference failed on a batch of %d region(s) from (%d,%d)\n", n,
+                     regions[0].x, regions[0].y);
+        return false;
+    }
+
+    for (int k = 0; k < n; ++k) {
+        // As Extractor::extract(Mat) does: unpack and widen to fp32 if needed
+        ncnn::Mat m = raw[k];
+        if (m.elempack != 1) {
+            ncnn::Mat unpacked;
+            ncnn::convert_packing(m, unpacked, 1, net.opt);
+            m = unpacked;
+        }
+        if (m.elembits() == 16) {
+            ncnn::Mat fp32;
+            ncnn::cast_float16_to_float32(m, fp32, net.opt);
+            m = fp32;
+        }
+        if (m.empty() || !finish_region(m, mi, inputs[k], regions[k], conf, nms_iou, out[k])) return false;
+    }
     return true;
 }
+#endif
 
 // How the thread budget is spread over the tiles. ncnn's convolution layers
 // fix their thread count when the model is loaded (weights are pre-arranged
@@ -602,31 +729,89 @@ static cv::Mat make_work_image(const cv::Mat& bgr, int size, float pre_scale, fl
     return work;
 }
 
+// Final cross-tile merge for --merge nmm/nms, as in the SAHI library
+// (GREEDYNMM / NMS with an IOS or IOU match metric). Objects cut by a tile
+// edge show up as a full box from one tile plus a fragment from the
+// neighbour; a fragment lies mostly inside the full box, so intersection over
+// the smaller area (IOS) catches it where IoU does not. With NMM, matched
+// boxes are merged into their union (two halves of one object become one box)
+// and keep the best score; with NMS they are dropped. Per class, highest score
+// first; output order is deterministic.
+static std::vector<Detection> merge_detections(const std::vector<Detection>& dets, const Options& opt) {
+    const bool use_ios = opt.match == "ios";
+    const bool merge_boxes = opt.merge == "nmm";
+    auto overlap = [&](const cv::Rect2f& a, const cv::Rect2f& b) {
+        const float ix = std::min(a.x + a.width, b.x + b.width) - std::max(a.x, b.x);
+        const float iy = std::min(a.y + a.height, b.y + b.height) - std::max(a.y, b.y);
+        if (ix <= 0.0f || iy <= 0.0f) return 0.0f;
+        const float inter = ix * iy, area_a = a.width * a.height, area_b = b.width * b.height;
+        const float denom = use_ios ? std::min(area_a, area_b) : (area_a + area_b - inter);
+        return denom > 0.0f ? inter / denom : 0.0f;
+    };
+
+    std::map<int, std::vector<size_t>> by_class;
+    for (size_t i = 0; i < dets.size(); ++i) by_class[dets[i].class_id].push_back(i);
+    std::vector<Detection> out;
+    for (auto& kv : by_class) {
+        std::vector<size_t>& order = kv.second;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) { return dets[a].confidence > dets[b].confidence; });
+        std::vector<char> used(order.size(), 0);
+        for (size_t i = 0; i < order.size(); ++i) {
+            if (used[i]) continue;
+            Detection keep = dets[order[i]];
+            const cv::Rect2f ref = keep.box;  // match against the original box, as SAHI does
+            float x1 = ref.x, y1 = ref.y, x2 = ref.x + ref.width, y2 = ref.y + ref.height;
+            for (size_t j = i + 1; j < order.size(); ++j) {
+                if (used[j]) continue;
+                const cv::Rect2f& b = dets[order[j]].box;
+                if (overlap(ref, b) <= opt.match_thresh) continue;
+                used[j] = 1;
+                if (merge_boxes) {
+                    x1 = std::min(x1, b.x); y1 = std::min(y1, b.y);
+                    x2 = std::max(x2, b.x + b.width); y2 = std::max(y2, b.y + b.height);
+                }
+            }
+            keep.box = cv::Rect2f(x1, y1, x2 - x1, y2 - y1);
+            out.push_back(keep);
+        }
+    }
+    return out;
+}
+
 // Detect on all tiles of one image and merge. Results go into per-tile slots
 // and are concatenated in order, so the output does not depend on thread
 // scheduling. `wide` (all cores in one extraction) is used when the image is a
 // single tile and the tile plan would leave cores idle; it is null otherwise.
+// On the GPU, tiles go in batches of up to `batch` per Vulkan submission, with
+// `plan.workers` batches in flight at once.
 static std::vector<Detection> run_tiled(const ncnn::Net& net, const ncnn::Net* wide, const ModelInfo& mi,
                                         const cv::Mat& work, const std::vector<Region>& tiles, float inv_scale,
-                                        int img_w, int img_h, const ThreadPlan& plan,
+                                        int img_w, int img_h, const ThreadPlan& plan, bool use_gpu, int batch,
                                         std::vector<std::unique_ptr<WorkerPools>>& pools, bool use_pools,
-                                        const Options& opt, size_t& n_raw, int& failed, ThreadPlan& used) {
+                                        const Options& opt, size_t& n_raw, int& failed, ThreadPlan& used,
+                                        int& n_batches) {
     std::vector<std::vector<Detection>> per_tile(tiles.size());
     int n_failed = 0;
     const float margin = static_cast<float>(opt.margin);
+    const bool drop_edges = opt.merge == "drop";
+    n_batches = 0;
 
-    // Detect on one tile, then drop objects touching an *interior* tile edge:
+    // With --merge drop, objects touching an *interior* tile edge are dropped:
     // with 50% overlap the neighbouring tile sees them whole. Objects on a real
-    // image edge are kept. Coordinates stay in the work image.
-    auto process = [&](const ncnn::Net& n, int i, WorkerPools* wp) {
+    // image edge are kept. With nmm/nms every detection is kept. Coordinates
+    // stay in the work image.
+    auto keep_tile_dets = [&](int i, const std::vector<Detection>& dets) {
         const Region& r = tiles[i];
-        std::vector<Detection> dets;
-        if (!detect_region(n, mi, work, r, opt.conf, opt.nms_iou, wp, dets)) return false;
+        auto& out = per_tile[i];
+        if (!drop_edges) {
+            out = dets;
+            return;
+        }
         const bool left_interior = r.x > 0;
         const bool top_interior = r.y > 0;
         const bool right_interior = r.x + r.width < work.cols;
         const bool bottom_interior = r.y + r.height < work.rows;
-        auto& out = per_tile[i];
         out.reserve(dets.size());
         for (const Detection& d : dets) {
             const float x0 = d.box.x - r.x, y0 = d.box.y - r.y;  // tile-local
@@ -637,10 +822,37 @@ static std::vector<Detection> run_tiled(const ncnn::Net& net, const ncnn::Net* w
             if (bottom_interior && y1 >= r.height - margin) continue;
             out.push_back(d);
         }
+    };
+    auto process = [&](const ncnn::Net& n, int i, WorkerPools* wp) {
+        std::vector<Detection> dets;
+        if (!detect_region(n, mi, work, tiles[i], opt.conf, opt.nms_iou, wp, dets)) return false;
+        keep_tile_dets(i, dets);
         return true;
     };
 
-    if (tiles.size() == 1 && wide) {
+    if (use_gpu) {
+#if NCNN_VULKAN
+        // Split the tiles into the fewest batches of at most `batch`, as even as possible
+        const int n_tiles = static_cast<int>(tiles.size());
+        n_batches = (n_tiles + batch - 1) / batch;
+        std::vector<int> start(n_batches + 1, 0);
+        for (int b = 0; b <= n_batches; ++b) start[b] = static_cast<int>(static_cast<long long>(n_tiles) * b / n_batches);
+        const int n_workers = std::max(1, std::min(plan.workers, n_batches));
+        used = {n_workers, plan.threads};
+        (void)n_workers;
+
+        #pragma omp parallel for num_threads(n_workers) schedule(dynamic, 1) reduction(+ : n_failed)
+        for (int b = 0; b < n_batches; ++b) {
+            const int s = start[b], n = start[b + 1] - start[b];
+            std::vector<std::vector<Detection>> dets(n);
+            if (!detect_regions_gpu(net, mi, work, &tiles[s], n, opt.conf, opt.nms_iou, dets.data())) {
+                n_failed += n;
+                continue;
+            }
+            for (int k = 0; k < n; ++k) keep_tile_dets(s + k, dets[k]);
+        }
+#endif
+    } else if (tiles.size() == 1 && wide) {
         used = {1, wide->opt.num_threads};
         if (!process(*wide, 0, use_pools ? pools[0].get() : nullptr)) ++n_failed;
     } else {
@@ -677,7 +889,9 @@ static std::vector<Detection> run_tiled(const ncnn::Net& net, const ncnn::Net* w
     }
     n_raw = all.size();
 
-    // Duplicates of objects seen whole by two overlapping tiles
+    // drop: duplicates of objects seen whole by two overlapping tiles.
+    // nmm/nms: also the fragments of objects cut by a tile edge.
+    if (!drop_edges) return merge_detections(all, opt);
     return apply_class_aware_nms(all, opt.conf, opt.nms_iou);
 }
 
@@ -893,7 +1107,7 @@ int main(int argc, char** argv) {
     // ---- Load the model once. One Net is shared by all workers: each tile gets
     //      its own Extractor, which ncnn allows concurrently. ----
     const int cores = opt.cores > 0 ? opt.cores : physical_cores();
-    const ThreadPlan plan = plan_threads(cores, opt);
+    ThreadPlan plan = plan_threads(cores, opt);
 
     bool use_gpu = false;
     std::string device = "CPU";
@@ -908,6 +1122,15 @@ int main(int argc, char** argv) {
 #else
         std::cerr << "Warning: built without Vulkan (configure with -DSAHI_VULKAN=ON); using CPU\n";
 #endif
+    }
+    // GPU: a worker is a batch of tiles in flight. Two keep the GPU busy while
+    // the CPU prepares and decodes the other batch; more mostly queue up.
+    if (use_gpu) {
+        if (opt.workers <= 0) plan.workers = 2;
+#ifndef _OPENMP
+        plan.workers = 1;
+#endif
+        if (opt.threads_per_worker <= 0) plan.threads = std::max(1, cores / plan.workers);
     }
 
     auto load_net = [&](ncnn::Net& n, int threads, bool concurrent) {
@@ -976,7 +1199,12 @@ int main(int argc, char** argv) {
         if (net.output_names().empty()) { std::cerr << "Model has no output blob; pass --out\n"; return 1; }
         mi.out_blob = net.output_names()[0];
     }
-    const int stride = opt.stride > 0 ? opt.stride : std::max(1, opt.size / 2);
+    // Tile stride: --stride, else from --overlap, else 50% overlap for drop and
+    // 20% (as in SAHI) for nmm/nms
+    const float overlap = opt.overlap >= 0.0f ? opt.overlap : (opt.merge == "drop" ? 0.5f : 0.2f);
+    const int stride = opt.stride > 0
+                           ? opt.stride
+                           : std::max(1, static_cast<int>(std::lround(mi.size * (1.0f - overlap))));
 
     // Check the blob names and output layout once, on a blank input, so a wrong
     // --in/--out or an unsupported model fails here instead of on every tile.
@@ -1010,8 +1238,19 @@ int main(int argc, char** argv) {
         }
     }
 
-    const std::string plan_desc = std::to_string(cores) + " cores: " + std::to_string(plan.workers) +
-                                  " tile(s) in parallel x " + std::to_string(plan.threads) + " thread(s)";
+    const std::string plan_desc =
+        use_gpu ? "batches of up to " + std::to_string(opt.batch) + " tile(s), " + std::to_string(plan.workers) +
+                      " in flight"
+                : std::to_string(cores) + " cores: " + std::to_string(plan.workers) + " tile(s) in parallel x " +
+                      std::to_string(plan.threads) + " thread(s)";
+    std::string merge_desc;
+    if (opt.merge == "drop") {
+        merge_desc = "merge drop (edge margin " + std::to_string(opt.margin) + ", then NMS)";
+    } else {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "merge %s (%s > %.2f)", opt.merge.c_str(), opt.match.c_str(), opt.match_thresh);
+        merge_desc = buf;
+    }
 
     const double init_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
     std::cout << "Model: " << param_path.string() << " + " << bin_path.filename().string() << " (" << mi.in_blob << " -> " << mi.out_blob
@@ -1022,7 +1261,9 @@ int main(int argc, char** argv) {
               << " [built without OpenMP: tiles run sequentially]"
 #endif
               << "\n"
-              << "Tiles: " << mi.size << "x" << mi.size << ", stride " << stride << ", edge margin " << opt.margin
+              << "Tiles: " << mi.size << "x" << mi.size << ", stride " << stride << " ("
+              << static_cast<int>(std::lround(100.0 * (mi.size - std::min(stride, mi.size)) / mi.size))
+              << "% overlap), " << merge_desc
               << (opt.pre_scale < 1.0f ? ", pre-scale " + std::to_string(opt.pre_scale).substr(0, 4) : std::string())
               << " | " << images.size() << " image(s)";
     if (!names_source.empty()) std::cout << " | " << class_names.size() << " class names from " << names_source;
@@ -1073,8 +1314,10 @@ int main(int argc, char** argv) {
             wide = get_wide();  // loaded on first use; not counted as inference time
             if (wide) ti_offset += clock::now() - tw;
         }
+        int n_batches = 0;
         std::vector<Detection> merged = run_tiled(net, wide, mi, work, tiles, inv_scale, bgr.cols, bgr.rows, plan,
-                                                  pools, use_pools, opt, n_raw, failed, used);
+                                                  use_gpu, opt.batch, pools, use_pools, opt, n_raw, failed, used,
+                                                  n_batches);
         const double infer_ms = std::chrono::duration<double, std::milli>(clock::now() - ti - ti_offset).count();
         ti_offset = clock::duration::zero();
 
@@ -1110,8 +1353,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::printf("%zu tiles (%d x %d thr), %zu raw -> %zu dets, %.1f ms%s\n",
-                    n_regions, used.workers, used.threads, n_raw, merged.size(), infer_ms,
+        char par[64];
+        if (use_gpu) std::snprintf(par, sizeof(par), "%d batch(es), %d in flight", n_batches, used.workers);
+        else std::snprintf(par, sizeof(par), "%d x %d thr", used.workers, used.threads);
+        std::printf("%zu tiles (%s), %zu raw -> %zu dets, %.1f ms%s\n",
+                    n_regions, par, n_raw, merged.size(), infer_ms,
                     failed ? (" | " + std::to_string(failed) + " region(s) failed").c_str() : "");
 
         // One line per detection: class name and confidence, highest first

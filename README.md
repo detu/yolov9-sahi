@@ -102,15 +102,20 @@ yolov9_sahi <model.param> <model.bin> <image|dir> [<image|dir> ...] [options]
 | `-q, --quiet` | off | don't print each detection's class name and confidence |
 | `--no-panel` | off | don't list the detections in the top-right corner of the output image |
 | `-s, --size` | `metadata.yaml` imgsz, else 640 | model input size = tile size |
-| `--stride` | half a tile | tile stride in pixels (default: 50% overlap) |
-| `--margin` | 8 | drop detections within this many pixels of an interior tile edge |
+| `--merge` | `drop` | how tiles are joined: `drop` (drop detections at interior tile edges, then NMS; 50% overlap), `nmm` (SAHI: keep all, merge an object's full box and fragments into one; 20% overlap) or `nms` (SAHI: keep all, suppress overlaps; 20% overlap). See [How the tiling works](#how-the-tiling-works) |
+| `--overlap` | 0.5 with `drop`, 0.2 with `nmm`/`nms` | tile overlap ratio, 0 ≤ r < 1 |
+| `--stride` | from `--overlap` | tile stride in pixels, instead of `--overlap` |
+| `--match` | `ios` | `nmm`/`nms`: overlap metric, `ios` (intersection over the smaller box; joins fragments) or `iou` |
+| `--match-thresh` | 0.5 | `nmm`/`nms`: overlap above which boxes are joined |
+| `--margin` | 8 | `drop`: drop detections within this many pixels of an interior tile edge |
 | `--pre-scale` | 1 | downscale the image by this factor (0–1] before tiling: fewer tiles, larger objects fit |
-| `-w, --workers` | physical cores | tiles run in parallel (OpenMP) |
+| `-w, --workers` | CPU: physical cores; GPU: 2 | CPU: tiles run in parallel (OpenMP). GPU: batches in flight at once |
 | `-t, --threads` | cores / workers | ncnn threads per tile |
 | `-j, --cores` | physical cores | total thread budget |
 | `--gpu` | off | Vulkan (needs `-DSAHI_VULKAN=ON`) |
+| `-b, --batch` | 8 | GPU: tiles recorded into one Vulkan submission |
 | `--conf` | 0.25 | confidence threshold |
-| `--iou` | 0.45 | NMS IoU threshold, within a tile and for the final merge |
+| `--iou` | 0.45 | NMS IoU threshold within a tile, and for the final merge with `drop` |
 | `--box` | `metadata.yaml`, else detected | box format in the output: `xyxy` or `cxcywh` |
 | `--pad` | `metadata.yaml`, else `center` | letterbox placement: `center` or `topleft` |
 | `--in`, `--out` | model's first input/output (`in0`, `out0`) | ncnn blob names |
@@ -130,23 +135,40 @@ off.
    averaging). If it is smaller than one tile, it is padded at the bottom/right with gray
    (114) to one tile, so coordinates don't move.
 2. **Tile grid.** Tiles are `size × size` (the model input size) at every `stride` pixels
-   (default half a tile, i.e. 50% overlap). The number of tiles per row/column is the
+   (default 50% overlap with `--merge drop`, 20% with `nmm`/`nms`). The number of tiles per row/column is the
    smallest that covers the image, and the last tile is clamped to the image border, so
    there are no partial or duplicate tiles. Tiles are read in place, not copied.
 3. **Per tile.** The tile is normalized to 0–1 RGB and run through YOLOv9; boxes are
    decoded (best class per anchor) and de-duplicated with class-aware NMS.
-4. **Edge filter.** A detection within `--margin` pixels of an *interior* tile edge (an
-   edge that isn't the image border) is dropped: it is probably cut, and with 50% overlap
-   the neighbouring tile sees the object whole. Detections on the real image border are
-   kept.
-5. **Merge.** The rest is mapped back to the original image (undoing the pre-scale),
-   clipped to the real image (dropping the gray padding) and merged with one class-aware
-   NMS, which removes objects seen whole by two overlapping tiles.
+4. **Edge filter** (`--merge drop` only). A detection within `--margin` pixels of an
+   *interior* tile edge (an edge that isn't the image border) is dropped: it is probably
+   cut, and with 50% overlap the neighbouring tile sees the object whole. Detections on
+   the real image border are kept.
+5. **Merge.** The detections are mapped back to the original image (undoing the
+   pre-scale) and clipped to the real image (dropping the gray padding). Then:
+   - `drop`: one class-aware NMS removes objects seen whole by two overlapping tiles.
+   - `nmm` / `nms`: as in the SAHI library. An object cut by a tile edge shows up as a
+     full box from one tile plus a fragment from the neighbour. The fragment lies mostly
+     inside the full box, so `ios` (intersection over the smaller box) matches it where
+     IoU would not. Per class, highest score first, every box overlapping it by more than
+     `--match-thresh` is merged into it (`nmm`: the union box, keeping the best score) or
+     dropped (`nms`).
 
-Output is deterministic regardless of the number of threads.
+Output is deterministic regardless of the number of threads or the GPU batch size.
 
-Objects larger than about a tile can't be seen whole by any tile, so the edge filter
-drops them. Use `--pre-scale` to shrink such images until the large objects fit in a
+**Which merge?** `drop` needs 50% overlap, because it relies on the neighbouring tile
+seeing every cut object whole. `nmm` joins the pieces instead, so 20% overlap is enough:
+about half the tiles, about twice as fast (1920×1080: 8 tiles instead of 15). This is
+the same tiling and merge as the `mnn` branch.
+
+| 1920×1080, YOLOv9-t, 2 CPU cores | Tiles | Inference |
+|---|---|---|
+| `--merge drop` (default) | 15 | 0.73 s |
+| `--merge nmm` | 8 | 0.39 s |
+
+With `drop`, objects larger than about a tile can't be seen whole by any tile, so the
+edge filter drops them; `nmm` merges their pieces, though the result is only as good as
+the pieces. Use `--pre-scale` to shrink such images until the large objects fit in a
 tile. For example, `--pre-scale 0.5` turns a 4000 px wide image into tiles that cover
 1280 px of the original.
 
@@ -176,3 +198,22 @@ Details:
   threads don't take cores from other tiles.
 - The next image is decoded and the previous result is drawn and saved in the background
   while the current image runs.
+
+### GPU (Vulkan)
+
+With `--gpu`, tiles are not sent to the GPU one at a time. Up to `--batch` tiles (default
+8) are recorded into **one Vulkan command buffer**: every tile's upload, network and
+download, submitted and waited on once. This saves a submit and fence wait per tile and
+lets the GPU run the tiles back to back, which is the closest ncnn gets to MNN's batched
+input. Each tile in a batch has its own GPU memory pool, so tiles never share
+intermediate buffers.
+
+`--workers` batches are in flight at once (default 2): while the GPU runs one batch, the
+CPU prepares the next batch's tiles and decodes the last one's results. The tiles of an
+image are split into the fewest batches of at most `--batch`, as even as possible (15
+tiles → 8 + 7). More GPU memory is used with larger batches; `-b 1` gives the old
+one-tile-per-submission behaviour.
+
+ncnn also has a batch dimension (`NCNN_BATCH`), but most layers (convolutions included)
+run it as a loop over the batch, plus a copy of every activation into the batch buffer,
+so recording separate tiles into one submission does the same GPU work without the copies.
