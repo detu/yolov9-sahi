@@ -1,5 +1,45 @@
 cmake_minimum_required(VERSION 3.18)
+
+# ---- Compiler: GCC 14 by default. GCC 16 can't build MNN (Vulkan build:
+#      "redefinition of struct std::numeric_limits<__int128 unsigned>" from
+#      libstdc++'s std_abs.h), so g++-14/gcc-14 are used when installed. To use
+#      another compiler, choose it explicitly: CXX=... CC=... cmake ..., or
+#      -DCMAKE_CXX_COMPILER=... -DCMAKE_C_COMPILER=..., or -DYOLOV9_GCC14=OFF.
+#      This must come before project(), and only takes effect in a fresh build
+#      directory (CMake keeps the compiler of the first configure).
+#      The same compilers are passed on to MNN's own build below.
+option(YOLOV9_GCC14 "Use GCC 14 (g++-14 / gcc-14) when installed and no compiler was chosen" ON)
+set(_yolov9_cc "")
+if(YOLOV9_GCC14 AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
+    find_program(YOLOV9_GXX14 NAMES g++-14)
+    find_program(YOLOV9_GCC14_C NAMES gcc-14)
+    if(YOLOV9_GXX14 AND YOLOV9_GCC14_C)
+        set(CMAKE_CXX_COMPILER "${YOLOV9_GXX14}")
+        set(_yolov9_cc "${YOLOV9_GCC14_C}")
+        message(STATUS "Using GCC 14: ${YOLOV9_GXX14} / ${YOLOV9_GCC14_C}")
+    else()
+        message(STATUS "GCC 14 (g++-14, gcc-14) not found; using the default compiler")
+    endif()
+endif()
+# C compiler for MNN's build (this project itself is C++ only)
+if(NOT _yolov9_cc)
+    if(DEFINED CMAKE_C_COMPILER)
+        set(_yolov9_cc "${CMAKE_C_COMPILER}")
+    elseif(DEFINED ENV{CC})
+        set(_yolov9_cc "$ENV{CC}")
+    endif()
+endif()
+if(_yolov9_cc)  # kept for later re-configures, which may run without CC set
+    set(YOLOV9_MNN_C_COMPILER "${_yolov9_cc}" CACHE INTERNAL "C compiler for MNN's build")
+endif()
+
 project(yolov9_sahi CXX)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+    message(WARNING "GCC ${CMAKE_CXX_COMPILER_VERSION} fails to build MNN (redefinition of "
+                    "std::numeric_limits<__int128 unsigned>). Install GCC 14 (g++-14 gcc-14) and "
+                    "configure a fresh build directory, or set CXX/CC to another compiler.")
+endif()
 
 # Default to Release: a Debug build makes inference many times slower.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -9,23 +49,17 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# GPU backend -- one of them, or none for a CPU-only build (the CPU backend is
-# always there):
-#   YOLOV9_CUDA   MNN with CUDA (NVIDIA)                       (default)
+# GPU backend -- one of them, or none for a CPU-only build (the default; the
+# CPU backend is always there):
+#   YOLOV9_CUDA   MNN with CUDA (NVIDIA)
 #   YOLOV9_VULKAN MNN with Vulkan (any GPU with a Vulkan driver)
-# Turning Vulkan on switches the CUDA default off; use a separate build
-# directory for each.
+# Use a separate build directory for each.
 option(YOLOV9_VULKAN "Build MNN's Vulkan backend (needs only the Vulkan loader at run time)" OFF)
-if(YOLOV9_VULKAN)
-    set(_cuda_default OFF)
-else()
-    set(_cuda_default ON)
-endif()
-option(YOLOV9_CUDA "Build MNN's CUDA backend (needs the CUDA toolkit / nvcc)" ${_cuda_default})
+option(YOLOV9_CUDA "Build MNN's CUDA backend (needs the CUDA toolkit / nvcc)" OFF)
 if(YOLOV9_CUDA AND YOLOV9_VULKAN)
     message(FATAL_ERROR "YOLOV9_CUDA and YOLOV9_VULKAN cannot both be ON; choose one:\n"
                         "  CUDA:   -DYOLOV9_CUDA=ON\n"
-                        "  Vulkan: -DYOLOV9_CUDA=OFF -DYOLOV9_VULKAN=ON\n"
+                        "  Vulkan: -DYOLOV9_VULKAN=ON\n"
                         "(use a separate build directory for each)")
 endif()
 option(YOLOV9_CUDA_NATIVE_ARCH "Compile MNN's CUDA kernels only for the GPU in this machine" ON)
@@ -51,7 +85,11 @@ set(_mnn_args
     -DMNN_BUILD_CONVERTER=ON
     -DMNN_BUILD_TOOLS=OFF -DMNN_BUILD_DEMO=OFF -DMNN_BUILD_TEST=OFF -DMNN_BUILD_BENCHMARK=OFF
     -DMNN_VULKAN=${YOLOV9_VULKAN}
-    -DMNN_CUDA=${YOLOV9_CUDA})
+    -DMNN_CUDA=${YOLOV9_CUDA}
+    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})    # same compiler as this project
+if(YOLOV9_MNN_C_COMPILER)
+    list(APPEND _mnn_args -DCMAKE_C_COMPILER=${YOLOV9_MNN_C_COMPILER})
+endif()
 
 if(YOLOV9_CUDA)
     # nvcc is often not on PATH (e.g. WSL2 without /usr/local/cuda/bin in PATH):

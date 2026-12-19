@@ -49,6 +49,9 @@ the larger batch is tried).
 ## Requirements
 
 - CMake ≥ 3.18, a C++17 compiler, OpenCV (core, imgproc, imgcodecs, dnn), OpenMP
+- **Compiler:** GCC 14 is used when installed (`g++-14`, `gcc-14`; on Ubuntu `sudo apt install g++-14 gcc-14`), for
+  this project and for MNN's build. GCC 16 can't build MNN. To use another compiler, set it when configuring a **new**
+  build directory: `CXX=g++-13 CC=gcc-13 cmake -B build ...` (or `-DYOLOV9_GCC14=OFF` for the system default).
 - **CUDA backend:** the CUDA toolkit (`nvcc`). cuDNN is **not** needed.
 - **Vulkan backend:** nothing at build time (MNN ships its own Vulkan headers); a Vulkan driver at run time.
 
@@ -63,20 +66,21 @@ git clone --recursive -b mnn https://github.com/detu/yolov9-sahi.git
 cd yolov9-sahi
 # (already cloned without --recursive, or switched branches?  git submodule update --init)
 
-# CUDA (+ CPU), the default
-cmake -B build
-cmake --build build -j 2
-
-# or Vulkan (+ CPU)
+# Vulkan (+ CPU)
 cmake -B build-vulkan -DYOLOV9_VULKAN=ON
 cmake --build build-vulkan -j 2
 
-# or CPU only
-cmake -B build-cpu -DYOLOV9_CUDA=OFF
+# or CUDA (+ CPU)
+cmake -B build-cuda -DYOLOV9_CUDA=ON
+cmake --build build-cuda -j 2
+
+# or CPU only, the default
+cmake -B build
+cmake --build build -j 2
 ```
 
 Only **one** GPU backend can be built: `YOLOV9_CUDA` and `YOLOV9_VULKAN` cannot both be `ON` (CMake stops with an
-error; turning Vulkan on switches the CUDA default off). The CPU backend is always included, so `--backend cpu`
+error). Both are off by default, which gives a CPU-only build. The CPU backend is always included, so `--backend cpu`
 works in every build. Use a separate build directory per backend. Builds are Release by default.
 
 The MNN submodule (pinned at 3.6.2) is configured and built automatically, including `MNNConvert`. The first build
@@ -85,7 +89,7 @@ takes a while; on machines with little RAM keep `-j` low (`-j 2`) — an out-of-
 
 | CMake option | Default | Meaning |
 |---|---|---|
-| `YOLOV9_CUDA` | `ON` | Build MNN's CUDA backend |
+| `YOLOV9_CUDA` | `OFF` | Build MNN's CUDA backend |
 | `YOLOV9_VULKAN` | `OFF` | Build MNN's Vulkan backend |
 | `YOLOV9_CUDA_ARCH` | *(nvidia-smi)* | GPU compute capability to compile for, e.g. `8.9` (RTX 40xx / RTX Ada laptop GPUs), `8.6` (RTX 30xx), `12.0` (RTX 50xx) |
 | `YOLOV9_CUDA_NATIVE_ARCH` | `ON` | Compile the CUDA kernels only for that one GPU (much faster build) |
@@ -148,6 +152,9 @@ more there are. `--no-panel` turns it off.
 
 ## Troubleshooting
 
+- **`redefinition of 'struct std::numeric_limits<__int128 unsigned>'`** (in `bits/std_abs.h`, while building MNN) –
+  GCC 16 can't build MNN. Install GCC 14 (`g++-14 gcc-14`) and configure a **new** build directory; it is picked up
+  automatically.
 - **`nvcc not found`** – install the CUDA toolkit or pass `-DYOLOV9_NVCC=/usr/local/cuda/bin/nvcc`; or build the
   Vulkan backend instead: `-DYOLOV9_CUDA=OFF -DYOLOV9_VULKAN=ON`.
 - **`Error generating file ... MNN_Cuda_Main_generated_*.cu.o`** – nvcc failed on one of MNN's CUDA files; the real
