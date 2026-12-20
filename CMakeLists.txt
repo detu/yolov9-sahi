@@ -56,7 +56,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Use a separate build directory for each.
 option(YOLOV9_VULKAN "Build MNN's Vulkan backend (needs only the Vulkan loader at run time)" OFF)
 option(YOLOV9_CUDA "Build MNN's CUDA backend (needs the CUDA toolkit / nvcc)" OFF)
-if(YOLOV9_CUDA AND YOLOV9_VULKAN)
+# MNN already installed (e.g. /usr/local, or a prefix given with -DMNN_ROOT=...):
+# link it instead of building the submodule. YOLOV9_CUDA / YOLOV9_VULKAN then
+# only say which GPU backends that MNN has, and both may be ON.
+option(YOLOV9_SYSTEM_MNN "Use an MNN installed on the system instead of building the submodule" OFF)
+if(YOLOV9_CUDA AND YOLOV9_VULKAN AND NOT YOLOV9_SYSTEM_MNN)
     message(FATAL_ERROR "YOLOV9_CUDA and YOLOV9_VULKAN cannot both be ON; choose one:\n"
                         "  CUDA:   -DYOLOV9_CUDA=ON\n"
                         "  Vulkan: -DYOLOV9_VULKAN=ON\n"
@@ -69,6 +73,40 @@ set(YOLOV9_CUDA_ARCH "" CACHE STRING "CUDA compute capability to build for (empt
 
 find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs dnn)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+
+if(YOLOV9_SYSTEM_MNN)
+    # ---- Installed MNN: headers, libMNN, the libraries an MNN_SEP_BUILD=ON
+    #      build (MNN's default) splits off, and MNNConvert if present.
+    set(_mnn_hints ${MNN_ROOT} $ENV{MNN_ROOT})
+    find_path(MNN_INCLUDE_DIR MNN/Interpreter.hpp HINTS ${_mnn_hints} PATH_SUFFIXES include)
+    find_library(MNN_LIBRARY NAMES MNN HINTS ${_mnn_hints} PATH_SUFFIXES lib lib64)
+    if(NOT MNN_INCLUDE_DIR OR NOT MNN_LIBRARY)
+        message(FATAL_ERROR "YOLOV9_SYSTEM_MNN: MNN not found (include/MNN/Interpreter.hpp, libMNN). "
+                            "Pass its install prefix, e.g. -DMNN_ROOT=/opt/mnn")
+    endif()
+    get_filename_component(_mnn_libdir "${MNN_LIBRARY}" DIRECTORY)
+    set(_mnn_libs "${MNN_LIBRARY}")
+    foreach(_part MNN_Express MNN_Vulkan MNN_CUDA)
+        find_library(YOLOV9_LIB_${_part} NAMES ${_part} PATHS "${_mnn_libdir}" NO_DEFAULT_PATH)
+        if(YOLOV9_LIB_${_part})
+            list(APPEND _mnn_libs "${YOLOV9_LIB_${_part}}")
+        endif()
+    endforeach()
+    add_library(mnn_lib INTERFACE)
+    target_include_directories(mnn_lib INTERFACE "${MNN_INCLUDE_DIR}")
+    # The backend libraries register themselves when loaded and nothing calls
+    # them directly, so keep them linked even with --as-needed.
+    target_link_libraries(mnn_lib INTERFACE "-Wl,--push-state,--no-as-needed" ${_mnn_libs} "-Wl,--pop-state")
+
+    get_filename_component(_mnn_prefix "${_mnn_libdir}" DIRECTORY)
+    find_program(MNN_CONVERTER MNNConvert HINTS ${_mnn_hints} "${_mnn_prefix}" PATH_SUFFIXES bin)
+    if(NOT MNN_CONVERTER)
+        message(STATUS "yolov9_sahi: MNNConvert not found; pass .mnn models, or put MNNConvert on PATH")
+        set(MNN_CONVERTER "")
+    endif()
+    string(REPLACE ";" " " _mnn_libs_msg "${_mnn_libs}")
+    message(STATUS "yolov9_sahi: system MNN: ${MNN_INCLUDE_DIR} | ${_mnn_libs_msg} | MNNConvert: ${MNN_CONVERTER}")
+else()
 
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/MNN/CMakeLists.txt")
     message(FATAL_ERROR "MNN submodule missing: run 'git submodule update --init'")
@@ -161,20 +199,27 @@ set_target_properties(mnn_lib PROPERTIES
     IMPORTED_LOCATION "${MNN_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/MNN/include")
 add_dependencies(mnn_lib mnn_build)
+endif()  # YOLOV9_SYSTEM_MNN
 
 # ---- The program
 add_executable(yolov9_sahi main.cpp region_detector.cpp mnn_runner.cpp onnx_meta.cpp)
-add_dependencies(yolov9_sahi mnn_build)
 target_include_directories(yolov9_sahi PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(yolov9_sahi PRIVATE mnn_lib ${OpenCV_LIBS} OpenMP::OpenMP_CXX)
 target_compile_definitions(yolov9_sahi PRIVATE
     YOLOV9_WITH_CUDA=$<BOOL:${YOLOV9_CUDA}>
-    YOLOV9_WITH_VULKAN=$<BOOL:${YOLOV9_VULKAN}>
-    YOLOV9_MNNCONVERT="${MNN_CONVERTER}")
-# Find libMNN.so at run time without LD_LIBRARY_PATH
-set_target_properties(yolov9_sahi PROPERTIES BUILD_RPATH "${MNN_BUILD_DIR}")
+    YOLOV9_WITH_VULKAN=$<BOOL:${YOLOV9_VULKAN}>)
+if(MNN_CONVERTER)
+    target_compile_definitions(yolov9_sahi PRIVATE YOLOV9_MNNCONVERT="${MNN_CONVERTER}")
+endif()
+if(NOT YOLOV9_SYSTEM_MNN)
+    add_dependencies(yolov9_sahi mnn_build)
+    # Find libMNN.so at run time without LD_LIBRARY_PATH
+    set_target_properties(yolov9_sahi PROPERTIES BUILD_RPATH "${MNN_BUILD_DIR}")
+endif()
 
-if(YOLOV9_CUDA)
+if(YOLOV9_CUDA AND YOLOV9_VULKAN)
+    set(_gpu "CUDA + Vulkan")
+elseif(YOLOV9_CUDA)
     set(_gpu "CUDA")
 elseif(YOLOV9_VULKAN)
     set(_gpu "Vulkan")
