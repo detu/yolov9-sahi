@@ -98,6 +98,52 @@ takes a while; on machines with little RAM keep `-j` low (`-j 2`) — an out-of-
 `nvcc` is searched on `PATH`, in `$CUDA_HOME`, `$CUDA_PATH`, `/usr/local/cuda` and `/usr/local/cuda-*` (newest
 first), so it does not need to be on `PATH` (common on WSL2).
 
+### With MNN already installed
+
+If MNN is already installed on the system, `-DYOLOV9_SYSTEM_MNN=ON` links that MNN instead of building the
+submodule. The build then takes seconds, and the submodule doesn't need to be checked out (clone without
+`--recursive`).
+
+```bash
+git clone -b mnn https://github.com/detu/yolov9-sahi.git
+cd yolov9-sahi
+
+# MNN in a standard prefix (/usr/local, /usr)
+cmake -B build -DYOLOV9_SYSTEM_MNN=ON
+cmake --build build -j 2
+
+# MNN somewhere else, with a Vulkan backend
+cmake -B build-vulkan -DYOLOV9_SYSTEM_MNN=ON -DMNN_ROOT=/opt/mnn -DYOLOV9_VULKAN=ON
+cmake --build build-vulkan -j 2
+```
+
+What CMake looks for, under `MNN_ROOT` (CMake option or environment variable) and then the standard prefixes:
+
+- `include/MNN/Interpreter.hpp` and `libMNN.so` (required);
+- `libMNN_Express.so`, `libMNN_Vulkan.so`, `libMNN_CUDA.so` next to `libMNN.so`, if present. MNN's own default
+  (`MNN_SEP_BUILD=ON`) puts these in separate libraries; they are linked when found. An MNN built with
+  `MNN_SEP_BUILD=OFF` has everything inside `libMNN.so`.
+- `MNNConvert` in `MNN_ROOT/bin`, the install prefix's `bin/` or on `PATH`. It is only needed to convert `.onnx`
+  files; without it, pass a `.mnn` model (convert it yourself with
+  `MNNConvert -f ONNX --modelFile model.onnx --MNNModel model.mnn --bizCode MNN`).
+
+With a system MNN, `YOLOV9_CUDA` and `YOLOV9_VULKAN` build nothing. They only tell the program which GPU backends
+your MNN has, so `--backend auto` tries them, and both may be `ON`. If the MNN doesn't actually have a backend you
+turn on, the program prints `... backend not available here; MNN uses CPU` and runs on the CPU. The configure step
+prints the MNN headers, libraries and converter it found. The MNN version should be 3.x (the submodule is 3.6.2).
+
+To install MNN yourself, for example with Vulkan into `/opt/mnn`:
+
+```bash
+git clone -b 3.6.2 https://github.com/alibaba/MNN.git && cd MNN
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DMNN_VULKAN=ON -DMNN_BUILD_CONVERTER=ON \
+      -DCMAKE_INSTALL_PREFIX=/opt/mnn -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+cmake --build build -j 2 && cmake --install build
+```
+
+For an MNN outside the standard library directories (such as `/opt/mnn/lib`), CMake adds its directory to the
+program's run path, so no `LD_LIBRARY_PATH` is needed. After installing into `/usr/local`, run `sudo ldconfig` once.
+
 ## Usage
 
 ```bash
